@@ -1,132 +1,247 @@
 #!/usr/bin/env python3
+"""Reimplementation of src/program.cbl for GnuCOBOL 3.
+
+Run from the cobol/ directory. Reads src/INPUT.DAT and updates
+data/ACCOUNTS.DAT, data/BOOKS.DAT, and data/TRANSACTIONS.DAT with the
+same fixed-length sequential layout and numeric rules as GnuCOBOL 3.
 """
-Re-implementation of the COBOL BOOKFORUM program.
-Reads from src/INPUT.DAT and updates data/*.DAT files accordingly.
-Run from the cobol/ directory.
-"""
 
-import os
+import sys
+from pathlib import Path
 
-def read_fixed_records(path, record_len):
-    """Read a file as fixed-length records. Returns list of strings."""
-    if not os.path.exists(path):
-        return []
-    with open(path, 'rb') as f:
-        data = f.read()
-    records = []
-    for i in range(0, len(data), record_len):
-        chunk = data[i:i+record_len]
-        if len(chunk) < record_len:
-            # Pad short records with spaces (common COBOL behavior)
-            chunk = chunk + b' ' * (record_len - len(chunk))
-        records.append(chunk.decode('ascii', errors='replace'))
-    return records
+INPUT_PATH = "src/INPUT.DAT"
+ACCOUNTS_PATH = "data/ACCOUNTS.DAT"
+BOOKS_PATH = "data/BOOKS.DAT"
+TRANSACTIONS_PATH = "data/TRANSACTIONS.DAT"
 
-def write_fixed_records(path, records):
-    """Write list of fixed-length record strings back to file."""
-    with open(path, 'wb') as f:
-        for rec in records:
-            f.write(rec.encode('ascii'))
+INPUT_LEN = 22
+ACCOUNT_LEN = 34
+BOOK_LEN = 28
+TRANSACTION_LEN = 22
 
-def main():
-    # Record lengths
-    ACCT_LEN = 34  # 4+20+10
-    BOOK_LEN = 28  # 4+20+4
-    TRANS_LEN = 22 # 4+10+4+4
-    INPUT_LEN = 22 # 4+4+4+10
+_MASK64 = (1 << 64) - 1
 
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    data_dir = os.path.join(base_dir, 'data')
-    src_dir = os.path.join(base_dir, 'src')
 
-    input_path = os.path.join(src_dir, 'INPUT.DAT')
-    acct_path = os.path.join(data_dir, 'ACCOUNTS.DAT')
-    book_path = os.path.join(data_dir, 'BOOKS.DAT')
-    trans_path = os.path.join(data_dir, 'TRANSACTIONS.DAT')
+class CobolAbort(Exception):
+    """A fatal file-status error. GnuCOBOL stops the run for these."""
 
-    # Read input
-    input_records = read_fixed_records(input_path, INPUT_LEN)
-    if not input_records:
+
+class SeqFile:
+    """Fixed-length record-sequential file, GnuCOBOL 3 style.
+
+    Records are concatenated with no delimiters. A short read at end of
+    file leaves the unread tail of the record buffer as it was. REWRITE
+    is allowed only after a read that filled the whole record, and only
+    once; a second REWRITE or a REWRITE after a short read is status 43.
+    """
+
+    def __init__(self, path, rec_size):
+        self.path = path
+        self.rec_size = rec_size
+        self.data = bytearray()
+        self.buf = bytearray(rec_size)
+        self.pos = 0
+        self.read_done = False
+        self.mode = None
+
+    def open(self, mode):
+        try:
+            self.data = bytearray(Path(self.path).read_bytes())
+        except OSError:
+            raise CobolAbort()
+        self.mode = mode
+        self.pos = len(self.data) if mode == "extend" else 0
+        self.read_done = False
+
+    def read(self):
+        self.read_done = False
+        if self.pos >= len(self.data):
+            return None
+        n = min(self.rec_size, len(self.data) - self.pos)
+        self.buf[:n] = self.data[self.pos:self.pos + n]
+        self.pos += n
+        if n == self.rec_size:
+            self.read_done = True
+        return self.buf
+
+    def rewrite(self):
+        if self.mode != "io" or not self.read_done:
+            raise CobolAbort()
+        self.read_done = False
+        start = self.pos - self.rec_size
+        if start < 0:
+            raise CobolAbort()
+        end = start + self.rec_size
+        if len(self.data) < end:
+            self.data.extend(b"\x00" * (end - len(self.data)))
+        self.data[start:end] = self.buf
+        self._flush()
+
+    def append(self, record):
+        if self.mode != "extend":
+            raise CobolAbort()
+        self.data.extend(record)
+        self.pos = len(self.data)
+        self._flush()
+
+    def _flush(self):
+        Path(self.path).write_bytes(self.data)
+
+
+def move_display(src, src_scale, dst_size, dst_scale):
+    """Numeric DISPLAY move: decimal alignment, NUL and space become '0'."""
+    dst = bytearray(b"0" * dst_size)
+    lf1 = -src_scale
+    lf2 = -dst_scale
+    hf1 = len(src) + lf1
+    hf2 = dst_size + lf2
+    lcf = max(lf1, lf2)
+    gcf = min(hf1, hf2)
+    if gcf > lcf:
+        csize = gcf - lcf
+        p = hf1 - gcf
+        q = hf2 - gcf
+        for i in range(csize):
+            b = src[p + i]
+            dst[q + i] = 0x30 if b in (0x00, 0x20) else b
+    return bytes(dst)
+
+
+def parse_display(data, scale):
+    """Decode an unsigned DISPLAY field the way libcob 3.1 does.
+
+    Returns (unscaled_integer, scale). The numeric value is
+    unscaled_integer * 10**(-scale).
+    """
+    if data[0] == 255:
+        return 10 ** len(data), scale
+    if data[0] == 0:
+        return -(10 ** len(data)), scale
+
+    size = len(data)
+    i = 0
+    while size > 1 and (data[i] & 0x0F) == 0:
+        size -= 1
+        i += 1
+
+    n = 0
+    for j in range(i, i + size):
+        if n:
+            n = (n * 10) & _MASK64
+        n = (n + (data[j] - 48)) & _MASK64
+    return n, scale
+
+
+def format_unsigned(value, width):
+    """Store into unsigned PIC 9: absolute value, keep the low-order digits."""
+    digits = abs(value) % (10 ** width)
+    return f"{digits:0{width}d}".encode("ascii")
+
+
+def apply_amount(balance, ws_amount, op):
+    """ADD/SUBTRACT WS-AMOUNT (9(10)V99) to/from a PIC 9(10) balance."""
+    bal, bal_scale = parse_display(balance, 0)
+    amt, amt_scale = parse_display(ws_amount, 2)
+    if bal_scale < amt_scale:
+        bal *= 10 ** (amt_scale - bal_scale)
+        bal_scale = amt_scale
+    elif amt_scale < bal_scale:
+        amt *= 10 ** (bal_scale - amt_scale)
+        amt_scale = bal_scale
+    result = (bal - amt) if op == "sub" else (bal + amt)
+    if bal_scale > 0:
+        div = 10 ** bal_scale
+        if result < 0:
+            result = -((-result) // div)
+        else:
+            result //= div
+    elif bal_scale < 0:
+        result *= 10 ** (-bal_scale)
+    return format_unsigned(result, 10)
+
+
+def run():
+    accounts = SeqFile(ACCOUNTS_PATH, ACCOUNT_LEN)
+    books = SeqFile(BOOKS_PATH, BOOK_LEN)
+
+    inp = SeqFile(INPUT_PATH, INPUT_LEN)
+    inp.open("input")
+    rec = inp.read()
+    if rec is None:
         print("Error: Input file is empty")
         return
 
-    rec = input_records[0]
-    buyer_id = rec[0:4]
-    seller_id = rec[4:8]
-    book_id = rec[8:12]
-    amount_str = rec[12:22].strip()
-    try:
-        amount = int(amount_str) if amount_str else 0
-    except ValueError:
-        amount = 0
+    buyer = bytes(rec[0:4])
+    seller = bytes(rec[4:8])
+    book = bytes(rec[8:12])
+    ws_amount = move_display(bytes(rec[12:22]), 0, 12, 2)
 
-    # Validate
     buyer_found = False
     seller_found = False
     book_found = False
     valid_owner = False
 
-    # Check accounts
-    acct_records = read_fixed_records(acct_path, ACCT_LEN)
-    for arec in acct_records:
-        aid = arec[0:4]
-        if aid == buyer_id:
+    accounts.open("input")
+    while True:
+        rec = accounts.read()
+        if rec is None:
+            break
+        acct_id = bytes(rec[0:4])
+        if acct_id == buyer:
             buyer_found = True
-        if aid == seller_id:
+        if acct_id == seller:
             seller_found = True
 
-    # Check books
-    book_records = read_fixed_records(book_path, BOOK_LEN)
-    for brec in book_records:
-        bid = brec[0:4]
-        if bid == book_id:
+    books.open("input")
+    while True:
+        rec = books.read()
+        if rec is None:
+            break
+        if bytes(rec[0:4]) == book:
             book_found = True
-            owner = brec[24:28]
-            if owner == seller_id:
+            if bytes(rec[24:28]) == seller:
                 valid_owner = True
 
-    print(" ")  # matches COBOL DISPLAY " "
-
-    if buyer_found and seller_found and book_found and valid_owner:
-        # Process transaction
-        # Update accounts
-        for i, arec in enumerate(acct_records):
-            aid = arec[0:4]
-            bal_str = arec[24:34]
-            try:
-                bal = int(bal_str)
-            except ValueError:
-                bal = 0
-            if aid == buyer_id:
-                bal -= amount
-                new_bal = f"{bal:010d}"
-                acct_records[i] = arec[0:24] + new_bal
-            if aid == seller_id:
-                bal += amount
-                new_bal = f"{bal:010d}"
-                acct_records[i] = arec[0:24] + new_bal
-        write_fixed_records(acct_path, acct_records)
-
-        # Update books
-        for i, brec in enumerate(book_records):
-            bid = brec[0:4]
-            if bid == book_id:
-                book_records[i] = brec[0:24] + buyer_id
-        write_fixed_records(book_path, book_records)
-
-        # Append transaction
-        # amount as 10 digits, buyer, seller
-        trans_rec = book_id + f"{amount:010d}" + seller_id + buyer_id
-        # Ensure length 22
-        if len(trans_rec) < TRANS_LEN:
-            trans_rec = trans_rec.ljust(TRANS_LEN)
-        trans_records = read_fixed_records(trans_path, TRANS_LEN)
-        trans_records.append(trans_rec)
-        write_fixed_records(trans_path, trans_records)
-
-        print("Transaction completed successfully")
-    else:
+    print(" ")
+    if not (buyer_found and seller_found and book_found and valid_owner):
         print("Transaction failed due to validation errors")
+        return
+
+    accounts.open("io")
+    while True:
+        rec = accounts.read()
+        if rec is None:
+            break
+        acct_id = bytes(rec[0:4])
+        if acct_id == buyer:
+            accounts.buf[24:34] = apply_amount(bytes(rec[24:34]), ws_amount, "sub")
+            accounts.rewrite()
+        if acct_id == seller:
+            accounts.buf[24:34] = apply_amount(bytes(rec[24:34]), ws_amount, "add")
+            accounts.rewrite()
+
+    books.open("io")
+    while True:
+        rec = books.read()
+        if rec is None:
+            break
+        if bytes(rec[0:4]) == book:
+            books.buf[24:28] = buyer
+            books.rewrite()
+
+    trans_amount = move_display(ws_amount, 2, 10, 0)
+    transactions = SeqFile(TRANSACTIONS_PATH, TRANSACTION_LEN)
+    transactions.open("extend")
+    transactions.append(book + trans_amount + seller + buyer)
+    print("Transaction completed successfully")
+
+
+def main():
+    try:
+        run()
+    except CobolAbort:
+        sys.exit(1)
+
 
 if __name__ == "__main__":
     main()
